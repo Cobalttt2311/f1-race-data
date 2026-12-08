@@ -37,8 +37,9 @@ The primary objective of this project is to provide a solid, zero-maintenance da
 
 ## 📊 Data Source & Acknowledgements
 
-* **Dataset Source**: [Kaggle - Formula 1 Race Data (1950 - 2026)](https://www.kaggle.com/datasets/jtrotman/formula-1-race-data)
-* **Special Thanks**: Sincere gratitude to **James Trotman** for collecting, maintaining, and sharing this comprehensive Formula 1 dataset with the data science community.
+* **Core Historical & Race Results Dataset**: [Kaggle - Formula 1 Race Data (1950 - 2026)](https://www.kaggle.com/datasets/jtrotman/formula-1-race-data) via `kagglehub`
+* **Telemetry, Practice, Sprint Qualifying & Lap-by-Lap Data (2026+)**: [`fastf1`](https://github.com/theOehrly/Fast-F1) Python library (`fast-f1/fast-f1.py`)
+* **Special Thanks**: Sincere gratitude to **James Trotman** for maintaining the Kaggle Formula 1 dataset and to the **FastF1** maintainers for providing open-source F1 timing & telemetry access.
 
 ---
 
@@ -62,6 +63,21 @@ The pipeline synchronizes **14 core relational tables**:
 | `pit_stops` | Pit stop timings, stop counts, lap numbers, duration, and milliseconds |
 | `lap_times` | Lap-by-lap timings, milliseconds, and track positions |
 | `status` | Finishing status codes (e.g., Finished, Collision, Engine, Gearbox, etc.) |
+
+### Additional FastF1 Telemetry Tables (`fast-f1/fast-f1.py`, 2026+)
+
+Several modern analytics and telemetry features are populated separately using the **`fastf1`** library into **8 additional tables**:
+
+| Table Name | Sessions | Description |
+| :--- | :--- | :--- |
+| `fastf1_practice_results` | `FP1`, `FP2`, `FP3` | Practice session classifications, best laps, gaps, & laps completed |
+| `fastf1_sprint_qualifying` | `SQ` | Sprint Qualifying (`SQ1`, `SQ2`, `SQ3`) classification & times |
+| `fastf1_tyre_stints` | `R`, `S` | Tyre compound stints, stint lap ranges, tyre life, & fresh-tyre flags |
+| `fastf1_lap_details` | `Q`, `SQ`, `S`, `R` | Best Sector 1/2/3 times (with purple-sector flags) & speed traps (`I1`, `I2`, `FL`, `ST`) |
+| `fastf1_car_telemetry` | `Q`, `SQ`, `R` | Downsampled fastest-lap telemetry (`Distance`, `TimeMs`, `Speed`, `Throttle`, `Brake`, `nGear`, `X/Y`) |
+| `fastf1_circuit_corners` | — | Circuit corner numbers, letters, distances, & track coordinates (`T1..Tn`) |
+| `fastf1_weather` | `FP1`–`FP3`, `Q`, `SQ`, `S`, `R` | Session air temp, track temp, humidity, wind speed, & rainfall flag |
+| `fastf1_race_laps` | `FP1`–`FP3`, `Q`, `SQ`, `S`, `R` | Lap-by-lap lap times, pit-in/pit-out markers, & compound per driver |
 
 ---
 
@@ -150,6 +166,22 @@ if __name__ == "__main__":
     # while True:
     #     schedule.run_pending()
     #     time.sleep(1)
+```
+
+### 3. FastF1 Telemetry & Sprint Qualifying Sync (`fast-f1/fast-f1.py`)
+Run the FastF1 ingestion script (automatically executed after `main.py` in GitHub Actions):
+```bash
+# Sync all completed rounds not yet in PostgreSQL (default: 2026)
+python fast-f1/fast-f1.py --all-completed
+
+# Sync a specific round (or force re-sync)
+python fast-f1/fast-f1.py --year 2026 --round 2 --force
+
+# Sync Sprint Qualifying (SQ1/SQ2/SQ3, lap records, & fastest-lap telemetry) only
+python fast-f1/fast-f1.py --year 2026 --sq-only
+
+# Sync lap-by-lap records only (without car telemetry)
+python fast-f1/fast-f1.py --year 2026 --laps-only
 ```
 
 ---

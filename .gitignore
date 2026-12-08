@@ -1,4 +1,4 @@
-﻿# Environment variables
+# Environment variables
 .env
 .env.local
 .env.*.local
@@ -29,3 +29,10 @@ desktop.ini
 # Logs & Temporary files
 *.log
 .gemini/
+
+# FastF1 cache
+.fastf1_cache/
+*.sqlite
+
+# Manual one-off scripts
+scripts/sync_hall_of_fame.py
