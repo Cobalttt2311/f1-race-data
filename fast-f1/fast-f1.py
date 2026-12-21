@@ -3,9 +3,9 @@ import json
 import os
 import shutil
 import time
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
 
 import fastf1
 import pandas as pd
@@ -14,13 +14,10 @@ import schedule
 from psycopg2.extras import Json, execute_values
 from dotenv import load_dotenv
 
-from synced_rounds import SYNCED_ROUNDS
-
 
 BASE_DIR = Path(__file__).resolve().parent
 PARENT_DIR = BASE_DIR.parent
 CACHE_DIR = BASE_DIR / ".fastf1_cache"
-REGISTRY_PATH = BASE_DIR / "synced_rounds.py"
 CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
 # Load .env from fast-f1/ first, then parent f1-race-data/
@@ -747,7 +744,13 @@ def sync_car_telemetry_and_corners(
     return inserted
 
 
-def sync_round(year: int, rnd: int, laps_only: bool = False, sq_only: bool = False) -> bool:
+def sync_round(
+    year: int,
+    rnd: int,
+    laps_only: bool = False,
+    sq_only: bool = False,
+    target_sessions: Optional[List[str]] = None,
+) -> bool:
     """Sync one round. Returns False if FastF1 rate limit was hit so caller can stop."""
     mode_lbl = " (sq-only)" if sq_only else (" (laps-only)" if laps_only else "")
     print(f"\n[FastF1] Syncing {year} Round {rnd}{mode_lbl}...")
@@ -765,7 +768,12 @@ def sync_round(year: int, rnd: int, laps_only: bool = False, sq_only: bool = Fal
     finally:
         init_conn.close()
 
-    session_list = ("SQ",) if sq_only else ("FP1", "FP2", "FP3", "Q", "SQ", "S", "R")
+    if sq_only:
+        session_list = ("SQ",)
+    elif target_sessions:
+        session_list = tuple(target_sessions)
+    else:
+        session_list = ("FP1", "FP2", "FP3", "Q", "SQ", "S", "R")
     for session_type in session_list:
         try:
             session = fastf1.get_session(year, rnd, session_type)
@@ -820,14 +828,61 @@ def sync_round(year: int, rnd: int, laps_only: bool = False, sq_only: bool = Fal
                 pass
 
     print(f"[FastF1] Committed {year} Round {rnd} successfully.")
-    if not rate_limited and not laps_only and not sq_only:
-        record_synced_round(year, rnd)
     if not rate_limited:
         clear_fastf1_cache()
     return not rate_limited
 
 
-def get_completed_rounds(year: int) -> List[int]:
+SESSION_NAME_MAP = {
+    "practice 1": "FP1",
+    "practice 2": "FP2",
+    "practice 3": "FP3",
+    "qualifying": "Q",
+    "sprint qualifying": "SQ",
+    "sprint shootout": "SQ",
+    "sprint": "S",
+    "race": "R",
+}
+
+
+def get_schedule_completed_sessions(year: int) -> Dict[int, List[str]]:
+    """
+    Fetch the official season schedule directly from FastF1 and return
+    {round_number: [session_types...]} for sessions whose scheduled UTC time has passed.
+    Falls back to public.races if FastF1 schedule lookup fails.
+    """
+    now_utc = datetime.now(timezone.utc)
+    completed: Dict[int, List[str]] = {}
+    try:
+        schedule_df = fastf1.get_event_schedule(year, include_testing=False)
+        if schedule_df is not None and not schedule_df.empty:
+            for _, row in schedule_df.iterrows():
+                rnd_val = safe_int(row.get("RoundNumber"))
+                if not rnd_val or rnd_val <= 0:
+                    continue
+                sessions_for_round: List[str] = []
+                for idx in range(1, 6):
+                    s_name = row.get(f"Session{idx}")
+                    s_date = row.get(f"Session{idx}DateUtc")
+                    if pd.isna(s_name) or pd.isna(s_date):
+                        continue
+                    code = SESSION_NAME_MAP.get(str(s_name).strip().lower())
+                    if not code:
+                        continue
+                    dt = pd.Timestamp(s_date)
+                    if dt.tzinfo is None:
+                        dt = dt.tz_localize(timezone.utc)
+                    else:
+                        dt = dt.tz_convert(timezone.utc)
+                    if dt.to_pydatetime() <= now_utc:
+                        sessions_for_round.append(code)
+                if sessions_for_round:
+                    completed[rnd_val] = sessions_for_round
+            if completed:
+                return completed
+    except Exception as exc:
+        print(f"[FastF1 Warning] Could not fetch FastF1 schedule ({exc}); falling back to DB races.")
+
     conn = get_conn()
     try:
         with conn.cursor() as cur:
@@ -841,53 +896,44 @@ def get_completed_rounds(year: int) -> List[int]:
                 """,
                 (year, date.today()),
             )
-            return [int(r[0]) for r in cur.fetchall()]
+            for (rnd_no,) in cur.fetchall():
+                completed[int(rnd_no)] = ["FP1", "FP2", "FP3", "Q", "SQ", "S", "R"]
     finally:
         conn.close()
+    return completed
 
 
-def get_synced_rounds(year: int) -> set:
-    synced = {int(r) for r in SYNCED_ROUNDS.get(int(year), [])}
+def get_synced_sessions(year: int) -> Dict[int, Set[str]]:
+    """Query PostgreSQL for all (round, session_type) pairs already synced."""
+    synced: Dict[int, Set[str]] = {}
     conn = get_conn()
     try:
         with conn.cursor() as cur:
-            cur.execute("SELECT to_regclass('public.fastf1_car_telemetry') AS tbl;")
-            reg = cur.fetchone()
-            if reg and reg[0]:
+            table_checks = [
+                ("public.fastf1_practice_results", ("FP1", "FP2", "FP3")),
+                ("public.fastf1_car_telemetry", ("Q", "SQ", "R")),
+                ("public.fastf1_lap_details", ("S",)),
+            ]
+            for tbl, valid_sessions in table_checks:
+                cur.execute("SELECT to_regclass(%s) AS tbl;", (tbl,))
+                reg = cur.fetchone()
+                if not reg or not reg[0]:
+                    continue
                 cur.execute(
-                    """
-                    SELECT DISTINCT round::int
-                    FROM public.fastf1_car_telemetry
-                    WHERE year = %s AND session_type = 'R';
+                    f"""
+                    SELECT DISTINCT round::int, session_type
+                    FROM {tbl}
+                    WHERE year = %s AND session_type = ANY(%s);
                     """,
-                    (year,),
+                    (year, list(valid_sessions)),
                 )
-                synced.update(int(r[0]) for r in cur.fetchall())
+                for rnd_no, sess_type in cur.fetchall():
+                    synced.setdefault(int(rnd_no), set()).add(str(sess_type).upper())
     except Exception:
         pass
     finally:
         conn.close()
     return synced
-
-
-def record_synced_round(year: int, rnd: int) -> None:
-    yr = int(year)
-    rounds = sorted({int(r) for r in SYNCED_ROUNDS.get(yr, [])} | {int(rnd)})
-    SYNCED_ROUNDS[yr] = rounds
-
-    lines = [
-        "# Auto-updated registry of FastF1 seasons & rounds already synced to PostgreSQL.",
-        "# To re-sync a specific round, remove its number from the list or run with --force.",
-        "",
-        "SYNCED_ROUNDS = {",
-    ]
-    for y in sorted(SYNCED_ROUNDS.keys()):
-        r_list = ", ".join(str(x) for x in sorted(set(SYNCED_ROUNDS[y])))
-        lines.append(f"    {y}: [{r_list}],")
-    lines.append("}")
-    lines.append("")
-    REGISTRY_PATH.write_text("\n".join(lines), encoding="utf-8")
-    print(f"[Registry] Updated {REGISTRY_PATH.name}: {yr} -> {rounds}")
 
 
 def clear_fastf1_cache() -> None:
@@ -909,34 +955,53 @@ def clear_fastf1_cache() -> None:
 
 
 def sync_all_completed(year: int, force: bool = False, limit: Optional[int] = None, laps_only: bool = False, sq_only: bool = False) -> None:
-    rounds = get_completed_rounds(year)
-    if not rounds:
-        print(f"[FastF1] No completed rounds found for {year}.")
+    schedule_map = get_schedule_completed_sessions(year)
+    if not schedule_map:
+        print(f"[FastF1] No completed rounds/sessions found for {year}.")
         return
 
-    if not force and not laps_only and not sq_only:
-        synced = get_synced_rounds(year)
-        pending = [r for r in rounds if r not in synced]
-        print(f"[FastF1] {year}: {len(rounds)} completed, {len(synced)} already synced, {len(pending)} pending.")
-        rounds = pending
+    synced_map = {} if (force or laps_only or sq_only) else get_synced_sessions(year)
+    pending_rounds: List[tuple] = []
+
+    for rnd in sorted(schedule_map.keys()):
+        avail_sessions = schedule_map[rnd]
+        if sq_only:
+            if "SQ" in avail_sessions:
+                pending_rounds.append((rnd, ["SQ"]))
+            continue
+        already = synced_map.get(rnd, set())
+        missing = [s for s in avail_sessions if s not in already]
+        if missing:
+            pending_rounds.append((rnd, missing))
+
+    print(
+        f"[FastF1] {year}: {len(schedule_map)} completed round(s) from FastF1 schedule, "
+        f"{len(pending_rounds)} round(s) with pending sessions."
+    )
 
     if limit is not None and limit > 0:
-        rounds = rounds[:limit]
+        pending_rounds = pending_rounds[:limit]
 
-    if not rounds:
-        print(f"[FastF1] All completed rounds for {year} are already up to date.")
+    if not pending_rounds:
+        print(f"[FastF1] All completed rounds & sessions for {year} are already up to date.")
         return
 
-    for rnd in rounds:
-        ok = sync_round(year, rnd, laps_only=laps_only, sq_only=sq_only)
+    for rnd, sessions_to_sync in pending_rounds:
+        ok = sync_round(
+            year,
+            rnd,
+            laps_only=laps_only,
+            sq_only=sq_only,
+            target_sessions=None if (force and not sq_only) else sessions_to_sync,
+        )
         if not ok:
             print("[FastF1] Rate limit reached (500 calls/h). Stopping batch; remaining rounds will resume on next run.")
             break
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Standalone FastF1 Telemetry Sync (2026+)")
-    parser.add_argument("--year", type=int, default=2026, help="Season year (default: 2026)")
+    parser = argparse.ArgumentParser(description="Standalone FastF1 Telemetry Sync (Dynamic Schedule)")
+    parser.add_argument("--year", type=int, default=date.today().year, help="Season year (default: current year)")
     parser.add_argument("--round", type=int, default=None, help="Specific round number to sync")
     parser.add_argument("--all-completed", action="store_true", help="Sync all completed rounds (default when --round is omitted)")
     parser.add_argument("--force", action="store_true", help="Re-sync rounds even if already present in PostgreSQL")
