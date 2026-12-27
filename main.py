@@ -116,6 +116,48 @@ def download_data():
         return None
 
 
+ERGAST_PERFORMANCE_INDEXES = [
+    'CREATE INDEX IF NOT EXISTS idx_races_year_round ON public.races ("year", "round")',
+    'CREATE INDEX IF NOT EXISTS idx_races_raceid ON public.races ("raceId")',
+    'CREATE INDEX IF NOT EXISTS idx_races_circuitid ON public.races ("circuitId")',
+    'CREATE INDEX IF NOT EXISTS idx_results_raceid_posorder ON public.results ("raceId", "positionOrder")',
+    'CREATE INDEX IF NOT EXISTS idx_results_driverid_raceid ON public.results ("driverId", "raceId")',
+    'CREATE INDEX IF NOT EXISTS idx_results_constructorid_raceid ON public.results ("constructorId", "raceId")',
+    'CREATE INDEX IF NOT EXISTS idx_results_grid ON public.results ("grid")',
+    'CREATE INDEX IF NOT EXISTS idx_sprint_results_raceid_posorder ON public.sprint_results ("raceId", "positionOrder")',
+    'CREATE INDEX IF NOT EXISTS idx_sprint_results_driverid ON public.sprint_results ("driverId")',
+    'CREATE INDEX IF NOT EXISTS idx_driver_standings_raceid_pos ON public.driver_standings ("raceId", "position")',
+    'CREATE INDEX IF NOT EXISTS idx_driver_standings_driverid ON public.driver_standings ("driverId")',
+    'CREATE INDEX IF NOT EXISTS idx_constructor_standings_raceid_pos ON public.constructor_standings ("raceId", "position")',
+    'CREATE INDEX IF NOT EXISTS idx_constructor_standings_cid ON public.constructor_standings ("constructorId")',
+    'CREATE INDEX IF NOT EXISTS idx_qualifying_raceid_pos ON public.qualifying ("raceId", "position")',
+    'CREATE INDEX IF NOT EXISTS idx_qualifying_raceid_driverid ON public.qualifying ("raceId", "driverId")',
+    'CREATE INDEX IF NOT EXISTS idx_lap_times_raceid_lap_pos ON public.lap_times ("raceId", "lap", "position")',
+    'CREATE INDEX IF NOT EXISTS idx_lap_times_driverid ON public.lap_times ("driverId")',
+    'CREATE INDEX IF NOT EXISTS idx_pit_stops_raceid_stop_lap ON public.pit_stops ("raceId", "stop", "lap")',
+    'CREATE INDEX IF NOT EXISTS idx_pit_stops_driverid ON public.pit_stops ("driverId")',
+    'CREATE INDEX IF NOT EXISTS idx_drivers_driverid ON public.drivers ("driverId")',
+    'CREATE INDEX IF NOT EXISTS idx_drivers_code_upper ON public.drivers (UPPER("code"))',
+    'CREATE INDEX IF NOT EXISTS idx_constructors_cid ON public.constructors ("constructorId")',
+    'CREATE INDEX IF NOT EXISTS idx_circuits_cid ON public.circuits ("circuitId")',
+]
+
+
+def ensure_ergast_indexes(conn):
+    """Recreate performance indexes on Ergast tables after DROP/CREATE reload."""
+    created = 0
+    with conn.cursor() as cur:
+        for stmt in ERGAST_PERFORMANCE_INDEXES:
+            try:
+                cur.execute(stmt + ";")
+                conn.commit()
+                created += 1
+            except Exception as err:
+                conn.rollback()
+                print(f" -> [Index Warning] Skipped ({err})")
+    print(f"[Indexes] Ensured {created}/{len(ERGAST_PERFORMANCE_INDEXES)} PostgreSQL performance indexes.")
+
+
 def load_to_postgres(data_dir: Path):
     """
     Transform & High-Performance Load (Staging Table Pattern):
@@ -179,6 +221,7 @@ def load_to_postgres(data_dir: Path):
             print(f" -> [Error] Failed to load table '{table_name}': {error}")
 
     cur.close()
+    ensure_ergast_indexes(conn)
     conn.close()
 
     # Record sync timestamp to etl_metadata table
